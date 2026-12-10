@@ -59,112 +59,146 @@ from m5.objects import (
 from m5.objects.BaseMinorCPU import makeMinorDefaultFUPool
 from m5.objects.RiscvCPU import RiscvMinorCPU
 
-parser = argparse.ArgumentParser()
-parser.add_argument(
-    "--cmd",
-    required=True,
-    help="bare-metal ELF and arguments",
-)
-parser.add_argument("--cpu", choices=("minor",), default="minor")
-parser.add_argument("--mem-size", default="128MiB")
-parser.add_argument(
-    "--matrix-op-lat",
-    type=int,
-    default=16,
-    help="Ztt MatrixUnit operation and issue latency in cycles",
-)
-parser.add_argument(
-    "--vector-op-lat",
-    type=int,
-    default=6,
-    help="non-memory RVV VectorUnit operation latency in cycles",
-)
-args = parser.parse_args()
-if args.matrix_op_lat < 1 or args.vector_op_lat < 1:
-    parser.error("Matrix and Vector latencies must be positive")
-command = shlex.split(args.cmd)
-if not command:
-    parser.error("--cmd must contain a bare-metal ELF")
 
-memory_start = 0x7FFFF000
-reset_vector_size = 0x1000
-
-system = RiscvSystem()
-system.mem_mode = "timing"
-system.mem_ranges = [
-    AddrRange(
-        start=memory_start,
-        size=args.mem_size,
+def create_parser():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--cmd",
+        required=True,
+        help="bare-metal ELF and arguments",
     )
-]
-system.workload = RiscvBareMetal(
-    bootloader=command[0],
-    semihosting=RiscvSemihosting(
-        cmd_line=" ".join(command),
-        files_root_dir="/",
-    ),
-)
+    parser.add_argument("--cpu", choices=("minor",), default="minor")
+    parser.add_argument("--mem-size", default="128MiB")
+    parser.add_argument(
+        "--matrix-op-lat",
+        type=int,
+        default=16,
+        help="Ztt MatrixUnit operation and issue latency in cycles",
+    )
+    parser.add_argument(
+        "--vector-op-lat",
+        type=int,
+        default=6,
+        help="non-memory RVV VectorUnit operation latency in cycles",
+    )
+    for name, default in (
+        ("ame-nlen", 4),
+        ("ame-uds", 32),
+        ("ame-num-m-regs", 32),
+        ("ame-num-acc-regs", 4),
+    ):
+        parser.add_argument(
+            f"--{name}",
+            type=int,
+            help=f"Override the ISA default ({default})",
+        )
+    return parser
 
-system.iobus = IOXBar()
-system.membus = SystemXBar()
-system.membus.badaddr_responder = BadAddr(warn_access="warn")
-system.membus.default = system.membus.badaddr_responder.pio
-system.system_port = system.membus.cpu_side_ports
 
-system.platform = HiFive()
-system.platform.rtc = RiscvRTC(frequency="100MHz")
-system.platform.clint.int_pin = system.platform.rtc.int_pin
-system.platform.pci_host.internal_connect()
-system.platform.pci_host.connect_upper_bus(system.iobus, True)
-system.platform.attachOnChipIO(system.membus)
-system.platform.attachOffChipIO(system.iobus)
-system.platform.attachPlic()
-system.platform.setNumCores(1)
+def build_system(args):
+    if args.matrix_op_lat < 1 or args.vector_op_lat < 1:
+        raise ValueError("Matrix and Vector latencies must be positive")
+    command = shlex.split(args.cmd)
+    if not command:
+        raise ValueError("--cmd must contain a bare-metal ELF")
 
-system.bridge = Bridge(delay="50ns")
-system.bridge.mem_side_port = system.iobus.cpu_side_ports
-system.bridge.cpu_side_port = system.membus.mem_side_ports
-system.bridge.ranges = system.platform._off_chip_ranges()
+    memory_start = 0x7FFFF000
+    reset_vector_size = 0x1000
 
-system.iobridge = Bridge(delay="50ns", ranges=system.mem_ranges)
-system.iobridge.cpu_side_port = system.iobus.mem_side_ports
-system.iobridge.mem_side_port = system.membus.cpu_side_ports
-
-system.cache_line_size = 64
-system.voltage_domain = VoltageDomain(voltage="1V")
-system.clk_domain = SrcClockDomain(
-    clock="1GHz", voltage_domain=system.voltage_domain
-)
-system.cpu_clk_domain = SrcClockDomain(
-    clock="1GHz", voltage_domain=VoltageDomain()
-)
-
-system.cpu = RiscvMinorCPU(
-    clk_domain=system.cpu_clk_domain,
-    cpu_id=0,
-    executeFuncUnits=makeMinorDefaultFUPool(
-        matrix_op_lat=args.matrix_op_lat,
-        vector_op_lat=args.vector_op_lat,
-    ),
-)
-system.cpu.icache_port = system.membus.cpu_side_ports
-system.cpu.dcache_port = system.membus.cpu_side_ports
-system.cpu.createInterruptController()
-system.cpu.createThreads()
-
-system.cpu.mmu.pma_checker = PMAChecker(
-    uncacheable=[
-        *system.platform._on_chip_ranges(),
-        *system.platform._off_chip_ranges(),
+    system = RiscvSystem()
+    system.mem_mode = "timing"
+    system.mem_ranges = [
+        AddrRange(
+            start=memory_start,
+            size=args.mem_size,
+        )
     ]
-)
+    system.workload = RiscvBareMetal(
+        bootloader=command[0],
+        semihosting=RiscvSemihosting(
+            cmd_line=" ".join(command),
+            files_root_dir="/",
+        ),
+    )
 
-system.mem_ctrl = MemCtrl()
-system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
-system.mem_ctrl.port = system.membus.mem_side_ports
+    system.iobus = IOXBar()
+    system.membus = SystemXBar()
+    system.membus.badaddr_responder = BadAddr(warn_access="warn")
+    system.membus.default = system.membus.badaddr_responder.pio
+    system.system_port = system.membus.cpu_side_ports
 
-root = Root(full_system=True, system=system)
-m5.instantiate()
-exit_event = m5.simulate()
-print(f"gem5 exit: {exit_event.getCause()} at tick {m5.curTick()}")
-sys.exit(exit_event.getCode())
+    system.platform = HiFive()
+    system.platform.rtc = RiscvRTC(frequency="100MHz")
+    system.platform.clint.int_pin = system.platform.rtc.int_pin
+    system.platform.pci_host.internal_connect()
+    system.platform.pci_host.connect_upper_bus(system.iobus, True)
+    system.platform.attachOnChipIO(system.membus)
+    system.platform.attachOffChipIO(system.iobus)
+    system.platform.attachPlic()
+    system.platform.setNumCores(1)
+
+    system.bridge = Bridge(delay="50ns")
+    system.bridge.mem_side_port = system.iobus.cpu_side_ports
+    system.bridge.cpu_side_port = system.membus.mem_side_ports
+    system.bridge.ranges = system.platform._off_chip_ranges()
+
+    system.iobridge = Bridge(delay="50ns", ranges=system.mem_ranges)
+    system.iobridge.cpu_side_port = system.iobus.mem_side_ports
+    system.iobridge.mem_side_port = system.membus.cpu_side_ports
+
+    system.cache_line_size = 64
+    system.voltage_domain = VoltageDomain(voltage="1V")
+    system.clk_domain = SrcClockDomain(
+        clock="1GHz", voltage_domain=system.voltage_domain
+    )
+    system.cpu_clk_domain = SrcClockDomain(
+        clock="1GHz", voltage_domain=VoltageDomain()
+    )
+
+    system.cpu = RiscvMinorCPU(
+        clk_domain=system.cpu_clk_domain,
+        cpu_id=0,
+        executeFuncUnits=makeMinorDefaultFUPool(
+            matrix_op_lat=args.matrix_op_lat,
+            vector_op_lat=args.vector_op_lat,
+        ),
+    )
+    system.cpu.icache_port = system.membus.cpu_side_ports
+    system.cpu.dcache_port = system.membus.cpu_side_ports
+    system.cpu.createInterruptController()
+    system.cpu.createThreads()
+    for name in ("ame_nlen", "ame_uds", "ame_num_m_regs", "ame_num_acc_regs"):
+        value = getattr(args, name)
+        if value is None:
+            # Leave the SimObject's default untouched. Retain the effective
+            # value for configurations that construct a matching standby CPU.
+            setattr(args, name, int(getattr(system.cpu.isa[0], name)))
+        else:
+            for isa in system.cpu.isa:
+                setattr(isa, name, value)
+
+    system.cpu.mmu.pma_checker = PMAChecker(
+        uncacheable=[
+            *system.platform._on_chip_ranges(),
+            *system.platform._off_chip_ranges(),
+        ]
+    )
+
+    system.mem_ctrl = MemCtrl()
+    system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
+    system.mem_ctrl.port = system.membus.mem_side_ports
+
+    return system, command
+
+
+def run(args):
+    system, _ = build_system(args)
+    root = Root(full_system=True, system=system)
+    m5.instantiate()
+    exit_event = m5.simulate()
+    print(f"gem5 exit: {exit_event.getCause()} at tick {m5.curTick()}")
+    return exit_event.getCode()
+
+
+if __name__ == "__m5_main__" or __name__ == "__main__":
+    sys.exit(run(create_parser().parse_args()))
